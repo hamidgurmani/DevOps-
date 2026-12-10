@@ -1,9 +1,21 @@
 name: daily-job-digest
 
 on:
-  schedule:
-    - cron: "0 3 * * *"   # 03:00 UTC = 08:00 Pakistan time
-  workflow_dispatch:       # lets you run it manually from the Actions tab
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Show jobs posted in the last N days"
+        type: choice
+        options: ["1", "3"]
+        default: "3"
+      ignore_seen:
+        description: "Also include jobs that were already emailed before"
+        type: boolean
+        default: false
+  # Automatic daily run is OFF. To turn it on, remove the # from the next 2 lines
+  # (SerpAPI free plan = 250 searches/month; each run uses 7, so manual + daily can exceed it).
+  # schedule:
+  #   - cron: "0 3 * * *"   # 08:00 Pakistan time
 
 permissions:
   contents: write
@@ -26,6 +38,8 @@ jobs:
           SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
           MAIL_TO: hamid.ciit.09@gmail.com
           MAIL_FROM: hamid.ciit.09@gmail.com
+          DAYS: ${{ inputs.days || '3' }}
+          IGNORE_SEEN: ${{ inputs.ignore_seen || 'false' }}
         run: python jobs.py
 
       - name: Save seen jobs
