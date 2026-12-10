@@ -65,6 +65,11 @@ STRONG_NEG_DESC = re.compile(
 HIRING_RE = re.compile(
     r"hiring|looking for|vacanc|opening|openings|join (our|us)|send (your )?(cv|resume)|"
     r"apply|dm me|email (your|me)", re.I)
+SPAM_POST_RE = re.compile(
+    r"save these|websites|interview|follow .* for more|tips|how to|free course|"
+    r"cheat ?sheet|roadmap|europe|usa\b|us only|uk\b", re.I)
+LISTING_RE = re.compile(r"^\s*[\d,\+]+\s+.*\bjobs?\b|\bjobs? in\b|jobs? (vacancies|openings)", re.I)
+LISTING_URL_RE = re.compile(r"-jobs\.html|/jsearch/|/jobs-in-|/jobs/in-|/q-.*-l-", re.I)
 ROLE_RE = re.compile(
     r"devops|\bsre\b|site reliability|cloud engineer|kubernetes|terraform|"
     r"infrastructure engineer|platform engineer|aws engineer", re.I)
@@ -163,6 +168,18 @@ def age_from_ago(s):
     return n * {"minute": 1 / 1440, "hour": 1 / 24, "day": 1, "week": 7, "month": 30}[unit]
 
 
+def age_from_linkedin_url(url):
+    """LinkedIn post IDs embed the post time: (id >> 22) = milliseconds since epoch."""
+    m = re.search(r"(?:activity|ugcPost|share)[-:](\d{16,20})", url or "")
+    if not m:
+        return None
+    try:
+        ms = int(m.group(1)) >> 22
+        return max((NOW.timestamp() - ms / 1000) / 86400, 0)
+    except Exception:
+        return None
+
+
 def job(title, company, location, url, source, desc="", remote=None,
         kind="feed", age=None, snippet=""):
     return dict(title=strip_html(title), company=strip_html(company),
@@ -172,6 +189,8 @@ def job(title, company, location, url, source, desc="", remote=None,
 
 
 def fresh(j):
+    if j["kind"] == "post" and j["age"] is None:
+        return False
     return j["age"] is None or j["age"] <= DAYS + 0.5
 
 
@@ -217,8 +236,11 @@ def fetch_web():
             if kind == "web" and not is_trusted(link):
                 continue
             src = "LinkedIn post" if kind == "post" else domain(link)
+            age = age_from_ago(r.get("date", ""))
+            if kind == "post":
+                age = age_from_linkedin_url(link)  # exact date from the post ID
             out.append(job(r.get("title"), "", "", link, src, "", None, kind,
-                           age_from_ago(r.get("date", "")), r.get("snippet", "")))
+                           age, r.get("snippet", "")))
     return out
 
 
@@ -315,9 +337,15 @@ def classify(j):
     if kind == "post":
         if not (HIRING_RE.search(text) and ROLE_RE.search(text)):
             return None
-        if not any(c in text for c in PK_TIER1 + PK_OTHER + ("pakistan", "remote")):
+        if SPAM_POST_RE.search(text):
+            return None
+        # must clearly mention Pakistan or a Pakistani city (not just "remote")
+        if not any(c in text for c in PK_TIER1 + PK_OTHER + ("pakistan",)):
             return None
         return 5, "LinkedIn post"
+
+    if kind == "web" and (LISTING_RE.search(j["title"]) or LISTING_URL_RE.search(j["url"])):
+        return None  # search-result / listing pages, not a single job
 
     if kind in ("board", "web"):
         for c in PK_TIER1:
