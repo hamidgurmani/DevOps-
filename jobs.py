@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Daily DevOps job digest for Hamid. Runs on GitHub Actions, emails new matches.
+"""Job digest v2 for Hamid (DevOps / SRE / Cloud).
 
-Order of priority in the email:
-  Tier 1: Islamabad / Rawalpindi / Lahore (onsite, hybrid, remote)
-  Tier 2: Pakistan remote (Karachi, Peshawar, Multan, Bahawalpur, or Pakistan-wide)
-  Tier 3: Worldwide remote that explicitly allows Pakistan / worldwide / Asia
-  Tier 4: Remote with unclear location rules (verify before applying)
+Changes from v1:
+  - Only recent jobs (DAYS=1 or 3, set when you click Run workflow)
+  - Google Jobs results are kept only if a TRUSTED apply link exists
+    (LinkedIn, Indeed, Rozee, Bayt, Mustakbil, Glassdoor, Dice, official career pages / ATS)
+  - Extra Google searches limited to Rozee / Mustakbil / Bayt / Indeed Pakistan
+  - LinkedIn hiring POSTS (recruiter posts) in Pakistan
+  - Company career pages via public Greenhouse / Lever / Ashby job feeds
+  - WeWorkRemotely is OFF by default (set ENABLE_WWR=true to turn it on)
+  - Stricter title filter and region filter for worldwide remote jobs
+
+SerpAPI usage per run: 7 searches (free plan = 250 per month).
 """
-import os, re, json, sys, html, smtplib, datetime
+import os, re, json, sys, html, smtplib, datetime, time
+from urllib.parse import urlparse
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
@@ -18,177 +25,398 @@ UA = {"User-Agent": "Mozilla/5.0 (personal job digest)"}
 SEEN_FILE = "seen.json"
 MAIL_TO = os.environ.get("MAIL_TO", "hamid.ciit.09@gmail.com")
 MAIL_FROM = os.environ.get("MAIL_FROM", MAIL_TO)
+DAYS = int(os.environ.get("DAYS", "3") or 3)
+IGNORE_SEEN = os.environ.get("IGNORE_SEEN", "false").lower() == "true"
+ENABLE_WWR = os.environ.get("ENABLE_WWR", "false").lower() == "true"
 MIN_SCORE = 3
+UTC = datetime.timezone.utc
+NOW = datetime.datetime.now(UTC)
 
-# ---- Resume-based keyword weights -------------------------------------------
+# ---- Resume keywords (weights) ----------------------------------------------
 KW = {
     "devops": 3, "kubernetes": 3, "eks": 3, "terraform": 3, "aws": 3,
     "argocd": 3, "gitops": 3, "ansible": 2, "docker": 2, "ci/cd": 2,
     "jenkins": 2, "github actions": 2, "helm": 2, "prometheus": 2,
     "grafana": 2, "linux": 2, "sre": 2, "site reliability": 2,
+    "platform engineer": 2, "infrastructure": 2, "cloud": 2,
     "python": 1, "bash": 1, "cloudwatch": 1, "elk": 1, "iac": 1,
 }
 TITLE_OK = re.compile(
-    r"devops|sre\b|site reliability|cloud|platform engineer|infrastructure|"
-    r"kubernetes|release engineer|systems engineer|production engineer", re.I)
+    r"devops|\bsre\b|site reliability|cloud|platform engineer|infrastructure|"
+    r"kubernetes|release engineer|production engineer", re.I)
 TITLE_BAD = re.compile(
     r"intern\b|internship|director|head of|\bvp\b|principal|\bstaff\b|manager|"
-    r"sales|marketing|recruit", re.I)
+    r"sales|marketing|recruit|support engineer|technical support|help ?desk|"
+    r"data platform|data engineer|machine learning|\bml\b|\bai engineer|"
+    r"client platform|endpoint|enterprise platform|windows|macos|chromeos|"
+    r"mobile|atlassian|jira|software engineer|systems? administrator|it systems", re.I)
 
 PK_TIER1 = ("islamabad", "rawalpindi", "lahore")
-PK_TIER2 = ("karachi", "peshawar", "multan", "bahawalpur")
+PK_OTHER = ("karachi", "peshawar", "multan", "bahawalpur")
 POSITIVE_LOC = ("worldwide", "anywhere", "global", "pakistan", "asia", "apac",
                 "south asia", "international", "any location")
+NEG_REGION = re.compile(
+    r"\b(emea|europe|eu|us|usa|u\.s\.|north america|latam|latin america|"
+    r"canada|uk|united kingdom|brazil|mexico|costa rica)\b", re.I)
 STRONG_NEG_DESC = re.compile(
     r"must (be located|reside|live) in|us citizens? only|authorized to work in the|"
     r"work authorization in the (us|united states|eu|uk)|"
     r"only (considering|accepting) (candidates|applicants) (from|in)", re.I)
+HIRING_RE = re.compile(
+    r"hiring|looking for|vacanc|opening|openings|join (our|us)|send (your )?(cv|resume)|"
+    r"apply|dm me|email (your|me)", re.I)
+ROLE_RE = re.compile(
+    r"devops|\bsre\b|site reliability|cloud engineer|kubernetes|terraform|"
+    r"infrastructure engineer|platform engineer|aws engineer", re.I)
 
-# Google Jobs queries via SerpAPI (3 per day ~ 90/month fits the free tier)
-SERP_QUERIES = [
+# ---- Trusted sources --------------------------------------------------------
+TRUSTED = (
+    "linkedin.com", "indeed.com", "rozee.pk", "bayt.com", "mustakbil.com",
+    "glassdoor.com", "dice.com", "greenhouse.io", "lever.co", "ashbyhq.com",
+    "workable.com", "smartrecruiters.com", "bamboohr.com", "recruitee.com",
+    "breezy.hr", "myworkdayjobs.com", "icims.com", "teamtailor.com",
+)
+BLOCKED = ("jobleads", "learn4good", "up2staff", "jooble", "jobrapido")
+CAREER_RE = re.compile(r"(^|\.)careers?\.|/careers?(/|$|\?)", re.I)
+
+
+def is_trusted(url):
+    try:
+        u = urlparse(url)
+    except Exception:
+        return False
+    host, path = u.netloc.lower(), u.path.lower()
+    if any(b in host for b in BLOCKED):
+        return False
+    if any(host == t or host.endswith("." + t) for t in TRUSTED):
+        return True
+    return bool(CAREER_RE.search(host + path))
+
+
+def domain(url):
+    h = urlparse(url).netloc.lower()
+    return h[4:] if h.startswith("www.") else h
+
+
+# ---- Company career pages (public ATS feeds). Edit freely. -------------------
+# Unverified tokens are skipped silently if they fail. Only jobs whose location
+# says Pakistan or worldwide/anywhere/Asia are kept.
+COMPANIES = {
+    "greenhouse": ["gitlab", "cloudflare", "datadog", "elastic", "mongodb", "twilio",
+                   "okta", "dropbox", "reddit", "gusto", "databricks", "coinbase"],
+    "lever": ["palantir", "spotify"],
+    "ashby": ["notion", "ramp", "linear"],
+}
+
+# ---- SerpAPI queries (7 per run) --------------------------------------------
+GJOBS_QUERIES = [
     ("DevOps Engineer", "Islamabad, Pakistan"),
     ("DevOps Engineer", "Lahore, Pakistan"),
     ("DevOps Engineer remote", "Pakistan"),
 ]
+ROLES = '(devops OR "cloud engineer" OR SRE OR "site reliability")'
+CITIES = "(Islamabad OR Lahore OR Rawalpindi OR Pakistan)"
+WEB_QUERIES = [
+    (f"(site:rozee.pk OR site:mustakbil.com OR site:bayt.com) {ROLES} {CITIES}", "web"),
+    (f"site:pk.indeed.com {ROLES}", "web"),
+    (f'site:linkedin.com/posts ("we are hiring" OR hiring OR "looking for") {ROLES} '
+     f"(Islamabad OR Lahore OR Rawalpindi)", "post"),
+    (f'site:linkedin.com/posts (hiring OR "looking for" OR vacancy) {ROLES} '
+     f"(Pakistan OR remote)", "post"),
+]
 
 
+# ---- Helpers ----------------------------------------------------------------
 def strip_html(s):
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", s or "")).strip()
 
 
-def job(title, company, location, url, source, desc="", remote=None):
-    return dict(title=title or "", company=company or "", location=location or "",
-                url=url or "", source=source, desc=strip_html(desc), remote=remote)
+def age_from_dt(v):
+    """Datetime / epoch / ISO string -> age in days (float) or None."""
+    if v in (None, ""):
+        return None
+    try:
+        if isinstance(v, time.struct_time):
+            d = datetime.datetime(*v[:6], tzinfo=UTC)
+        elif isinstance(v, (int, float)):
+            d = datetime.datetime.fromtimestamp(v / 1000 if v > 1e11 else v, tz=UTC)
+        else:
+            d = datetime.datetime.fromisoformat(str(v).strip().replace("Z", "+00:00").replace(" ", "T"))
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=UTC)
+        return max((NOW - d).total_seconds() / 86400, 0)
+    except Exception:
+        return None
+
+
+def age_from_ago(s):
+    """'3 days ago' / '5 hours ago' -> days (float) or None."""
+    s = (s or "").lower()
+    if not s:
+        return None
+    if "just now" in s or "today" in s:
+        return 0.0
+    m = re.search(r"(\d+)\+?\s*(minute|hour|day|week|month)", s)
+    if not m:
+        return None
+    n, unit = int(m.group(1)), m.group(2)
+    return n * {"minute": 1 / 1440, "hour": 1 / 24, "day": 1, "week": 7, "month": 30}[unit]
+
+
+def job(title, company, location, url, source, desc="", remote=None,
+        kind="feed", age=None, snippet=""):
+    return dict(title=strip_html(title), company=strip_html(company),
+                location=strip_html(location), url=url or "", source=source,
+                desc=strip_html(desc), remote=remote, kind=kind, age=age,
+                snippet=strip_html(snippet))
+
+
+def fresh(j):
+    return j["age"] is None or j["age"] <= DAYS + 0.5
+
+
+def serp(params):
+    key = os.environ.get("SERPAPI_KEY")
+    if not key:
+        return {}
+    p = dict(params, api_key=key, gl="pk", hl="en")
+    d = requests.get("https://serpapi.com/search.json", params=p, timeout=60).json()
+    if "error" in d:
+        print("SerpAPI:", d["error"], file=sys.stderr)
+    return d
 
 
 # ---- Sources ----------------------------------------------------------------
+def fetch_gjobs():
+    chips = "date_posted:today" if DAYS <= 1 else "date_posted:3days"
+    out = []
+    for q, loc in GJOBS_QUERIES:
+        d = serp({"engine": "google_jobs", "q": q, "location": loc, "chips": chips})
+        for j in d.get("jobs_results", []):
+            link = next((o["link"] for o in (j.get("apply_options") or [])
+                         if o.get("link") and is_trusted(o["link"])), None)
+            if not link:
+                continue  # no trusted apply link -> skip
+            ext = j.get("detected_extensions", {})
+            out.append(job(j.get("title"), j.get("company_name"), j.get("location"),
+                           link, "Google Jobs / " + domain(link), j.get("description"),
+                           bool(ext.get("work_from_home")), "board",
+                           age_from_ago(ext.get("posted_at", ""))))
+    return out
+
+
+def fetch_web():
+    tbs = "qdr:d" if DAYS <= 1 else "qdr:w"
+    out = []
+    for q, kind in WEB_QUERIES:
+        d = serp({"engine": "google", "q": q, "num": 20, "tbs": tbs})
+        for r in d.get("organic_results", []):
+            link = r.get("link", "")
+            if not link:
+                continue
+            if kind == "web" and not is_trusted(link):
+                continue
+            src = "LinkedIn post" if kind == "post" else domain(link)
+            out.append(job(r.get("title"), "", "", link, src, "", None, kind,
+                           age_from_ago(r.get("date", "")), r.get("snippet", "")))
+    return out
+
+
 def fetch_remotive():
     r = requests.get("https://remotive.com/api/remote-jobs",
                      params={"category": "devops", "limit": 100}, headers=UA, timeout=60)
     return [job(j["title"], j["company_name"], j.get("candidate_required_location"),
-                j["url"], "Remotive", j.get("description"), True)
+                j["url"], "Remotive", j.get("description"), True, "feed",
+                age_from_dt(j.get("publication_date")))
             for j in r.json().get("jobs", [])]
 
 
 def fetch_remoteok():
     r = requests.get("https://remoteok.com/api", headers=UA, timeout=60)
-    return [job(j.get("position"), j.get("company"), j.get("location"),
-                j.get("url"), "RemoteOK", j.get("description"), True)
+    return [job(j.get("position"), j.get("company"), j.get("location"), j.get("url"),
+                "RemoteOK", j.get("description"), True, "feed",
+                age_from_dt(j.get("epoch") or j.get("date")))
             for j in r.json()[1:] if isinstance(j, dict)]
-
-
-def fetch_wwr():
-    out = []
-    for feed in ("remote-devops-sysadmin-jobs",):
-        d = feedparser.parse(f"https://weworkremotely.com/categories/{feed}.rss")
-        for e in d.entries:
-            company, _, title = e.get("title", "").partition(": ")
-            out.append(job(title or company, company if title else "",
-                           e.get("region", ""), e.get("link"),
-                           "WeWorkRemotely", e.get("summary"), True))
-    return out
 
 
 def fetch_jobicy():
     r = requests.get("https://jobicy.com/api/v2/remote-jobs",
                      params={"count": 50, "tag": "devops"}, headers=UA, timeout=60)
-    return [job(j.get("jobTitle"), j.get("companyName"), j.get("jobGeo"),
-                j.get("url"), "Jobicy", j.get("jobDescription"), True)
+    return [job(j.get("jobTitle"), j.get("companyName"), j.get("jobGeo"), j.get("url"),
+                "Jobicy", j.get("jobDescription"), True, "feed",
+                age_from_dt(j.get("pubDate")))
             for j in r.json().get("jobs", [])]
 
 
-def fetch_serp():
-    key = os.environ.get("SERPAPI_KEY")
-    if not key:
+def fetch_wwr():
+    if not ENABLE_WWR:
         return []
+    d = feedparser.parse("https://weworkremotely.com/categories/remote-devops-sysadmin-jobs.rss")
     out = []
-    for q, loc in SERP_QUERIES:
-        r = requests.get("https://serpapi.com/search.json", timeout=60, params={
-            "engine": "google_jobs", "q": q, "location": loc, "gl": "pk",
-            "hl": "en", "chips": "date_posted:3days", "api_key": key})
-        for j in r.json().get("jobs_results", []):
-            opts = j.get("apply_options") or []
-            url = opts[0]["link"] if opts else j.get("share_link", "")
-            ext = j.get("detected_extensions", {})
-            out.append(job(j.get("title"), j.get("company_name"), j.get("location"),
-                           url, "Google Jobs / " + (j.get("via") or "").replace("via ", ""),
-                           j.get("description"), bool(ext.get("work_from_home"))))
+    for e in d.entries:
+        company, _, title = e.get("title", "").partition(": ")
+        out.append(job(title or company, company if title else "", e.get("region", ""),
+                       e.get("link"), "WeWorkRemotely", e.get("summary"), True, "feed",
+                       age_from_dt(e.get("published_parsed"))))
+    return out
+
+
+def fetch_ats():
+    out = []
+    for token in COMPANIES.get("greenhouse", []):
+        try:
+            r = requests.get(f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs",
+                             headers=UA, timeout=40)
+            for j in r.json().get("jobs", []):
+                if not TITLE_OK.search(j.get("title", "")):
+                    continue
+                out.append(job(j["title"], token, (j.get("location") or {}).get("name", ""),
+                               j["absolute_url"], f"Career page: {token}", "", None, "ats",
+                               age_from_dt(j.get("updated_at"))))
+        except Exception as e:
+            print(f"greenhouse/{token} skipped: {e}", file=sys.stderr)
+    for token in COMPANIES.get("lever", []):
+        try:
+            r = requests.get(f"https://api.lever.co/v0/postings/{token}?mode=json",
+                             headers=UA, timeout=40)
+            for j in r.json():
+                if not TITLE_OK.search(j.get("text", "")):
+                    continue
+                out.append(job(j["text"], token, (j.get("categories") or {}).get("location", ""),
+                               j["hostedUrl"], f"Career page: {token}",
+                               j.get("descriptionPlain", ""), None, "ats",
+                               age_from_dt(j.get("createdAt"))))
+        except Exception as e:
+            print(f"lever/{token} skipped: {e}", file=sys.stderr)
+    for token in COMPANIES.get("ashby", []):
+        try:
+            r = requests.get(f"https://api.ashbyhq.com/posting-api/job-board/{token}",
+                             headers=UA, timeout=40)
+            for j in r.json().get("jobs", []):
+                if not TITLE_OK.search(j.get("title", "")):
+                    continue
+                out.append(job(j["title"], token, j.get("location", ""), j.get("jobUrl"),
+                               f"Career page: {token}", j.get("descriptionPlain", ""),
+                               j.get("isRemote"), "ats", age_from_dt(j.get("publishedAt"))))
+        except Exception as e:
+            print(f"ashby/{token} skipped: {e}", file=sys.stderr)
     return out
 
 
 # ---- Classification ---------------------------------------------------------
 def classify(j):
-    """Return (tier, label) or None to drop."""
+    """Return (tier, label) or None. Tier 5 = LinkedIn post."""
+    kind = j["kind"]
     loc = j["location"].lower()
-    text = f'{j["title"]} {loc}'.lower()
-    is_remote = bool(j["remote"]) or "remote" in text or "work from home" in text
+    title = j["title"].lower()
+    text = f"{title} {loc} {j['snippet'].lower()}"
+    is_remote = bool(j["remote"]) or any(w in text for w in ("remote", "work from home", "wfh"))
 
-    if j["source"].startswith("Google"):
-        if any(c in loc for c in PK_TIER1):
-            return 1, "Pakistan: " + j["location"]
-        if any(c in loc for c in PK_TIER2):
-            return (2, "Pakistan remote") if is_remote else None
-        if "pakistan" in loc:
-            return 2, "Pakistan (verify city / remote)"
-        if is_remote and loc in ("", "anywhere"):
+    if kind == "post":
+        if not (HIRING_RE.search(text) and ROLE_RE.search(text)):
+            return None
+        if not any(c in text for c in PK_TIER1 + PK_OTHER + ("pakistan", "remote")):
+            return None
+        return 5, "LinkedIn post"
+
+    if kind in ("board", "web"):
+        for c in PK_TIER1:
+            if c in text:
+                return 1, "Pakistan: " + c.title()
+        if any(c in text for c in PK_OTHER) or "pakistan" in text:
+            if is_remote:
+                return 2, "Pakistan remote"
+            if "pakistan" in text and not any(c in text for c in PK_OTHER):
+                return 2, "Pakistan (verify city / remote)"
+            return None
+        if kind == "board" and is_remote and loc in ("", "anywhere"):
             return 4, "Remote (verify eligibility)"
         return None
 
-    # Remote feeds: need explicit worldwide/Pakistan/Asia, or unclear -> verify
+    # kind == feed / ats: worldwide remote or Pakistan offices
+    for c in PK_TIER1:
+        if c in loc:
+            return 1, "Pakistan: " + c.title()
+    if "pakistan" in loc or any(c in loc for c in PK_OTHER):
+        return 2, "Pakistan: " + j["location"]
+    if NEG_REGION.search(title) and not re.search(r"asia|apac|pakistan", title, re.I):
+        return None
+    if STRONG_NEG_DESC.search(j["desc"]):
+        return None
     if any(p in loc for p in POSITIVE_LOC):
-        return 3, "Remote: " + (j["location"] or "worldwide")
-    if loc in ("", "remote", "remote work"):
-        if STRONG_NEG_DESC.search(j["desc"]):
-            return None
+        return 3, "Remote: " + j["location"]
+    if kind == "feed" and loc in ("", "remote", "remote work"):
         return 4, "Remote (verify eligibility)"
-    return None  # restricted to specific countries/regions
+    return None
 
 
 def score_job(j):
-    text = f'{j["title"]} {j["desc"]}'.lower()
+    text = f'{j["title"]} {j["desc"]} {j["snippet"]}'.lower()
     s = sum(w for k, w in KW.items() if re.search(r"\b" + re.escape(k) + r"\b", text))
     if re.search(r"devops|sre|site reliability|cloud", j["title"], re.I):
         s += 3
     return s
 
 
-# ---- Output -----------------------------------------------------------------
+def key_of(url):
+    return url.split("?")[0].split("#")[0]
+
+
+def posted_label(age):
+    if age is None:
+        return "-"
+    return "today" if age < 1 else f"{int(round(age))}d ago"
+
+
+# ---- Email ------------------------------------------------------------------
 def build_email(rows):
     today = datetime.date.today().isoformat()
+    window = "last 24 hours" if DAYS <= 1 else f"last {DAYS} days"
     if not rows:
-        return f"Job digest {today}: no new matches", "<p>No new matching jobs today.</p>"
-    tier_names = {1: "Tier 1 - Islamabad / Rawalpindi / Lahore",
-                  2: "Tier 2 - Pakistan remote",
-                  3: "Tier 3 - Worldwide remote (Pakistan/worldwide/Asia allowed)",
-                  4: "Tier 4 - Remote, eligibility unclear (verify)"}
-    parts = [f"<h2>New DevOps jobs - {today}</h2>"]
+        return (f"Job digest {today}: no new matches",
+                f"<p>No new matching jobs in the {window}.</p>")
+    names = {1: "Tier 1 - Islamabad / Rawalpindi / Lahore",
+             2: "Tier 2 - Pakistan remote",
+             3: "Tier 3 - Worldwide remote (Pakistan / worldwide / Asia allowed)",
+             4: "Tier 4 - Remote, eligibility unclear (verify)"}
+    th = ("<table border='1' cellpadding='6' cellspacing='0' "
+          "style='border-collapse:collapse;font-family:Arial;font-size:13px'>")
+    parts = [f"<h2>New DevOps jobs - {today} ({window})</h2>"]
     for t in (1, 2, 3, 4):
-        group = [r for r in rows if r["tier"] == t]
-        if not group:
+        g = [r for r in rows if r["tier"] == t]
+        if not g:
             continue
-        parts.append(f"<h3>{tier_names[t]} ({len(group)})</h3>"
-                     "<table border='1' cellpadding='6' cellspacing='0' "
-                     "style='border-collapse:collapse;font-family:Arial;font-size:13px'>"
-                     "<tr><th>Title</th><th>Company</th><th>Location</th>"
-                     "<th>Source</th><th>Match</th><th>Apply</th></tr>")
-        for r in group:
+        parts.append(f"<h3>{names[t]} ({len(g)})</h3>{th}<tr><th>Title</th><th>Company</th>"
+                     "<th>Location</th><th>Source</th><th>Posted</th><th>Match</th>"
+                     "<th>Apply</th></tr>")
+        for r in g:
             parts.append(
-                f"<tr><td>{html.escape(r['title'])}</td>"
-                f"<td>{html.escape(r['company'])}</td>"
-                f"<td>{html.escape(r['label'])}</td>"
-                f"<td>{html.escape(r['source'])}</td>"
-                f"<td>{r['score']}</td>"
+                f"<tr><td>{html.escape(r['title'])}</td><td>{html.escape(r['company'])}</td>"
+                f"<td>{html.escape(r['label'])}</td><td>{html.escape(r['source'])}</td>"
+                f"<td>{posted_label(r['age'])}</td><td>{r['score']}</td>"
                 f"<td><a href='{html.escape(r['url'])}'>Open</a></td></tr>")
         parts.append("</table>")
-    parts.append("<p style='color:#666;font-size:12px'>Always confirm the posting on the "
-                 "official page and read the eligibility line before applying.</p>")
-    return f"Job digest {today}: {len(rows)} new matches", "".join(parts)
+    posts = [r for r in rows if r["tier"] == 5]
+    if posts:
+        parts.append(f"<h3>LinkedIn recruiter posts ({len(posts)})</h3>{th}"
+                     "<tr><th>Post</th><th>Preview</th><th>Posted</th><th>Link</th></tr>")
+        for r in posts:
+            parts.append(
+                f"<tr><td>{html.escape(r['title'])}</td>"
+                f"<td>{html.escape(r['snippet'][:220])}</td>"
+                f"<td>{posted_label(r['age'])}</td>"
+                f"<td><a href='{html.escape(r['url'])}'>Open</a></td></tr>")
+        parts.append("</table>")
+    parts.append("<p style='color:#666;font-size:12px'>Match = how many of your resume "
+                 "keywords appear (higher is closer). Always confirm on the official "
+                 "posting and read the location rule before applying.</p>")
+    return f"Job digest {today}: {len(rows)} new matches ({window})", "".join(parts)
 
 
 def send_mail(subject, body_html):
     pwd = os.environ.get("GMAIL_APP_PASSWORD")
     if not pwd:
-        print("GMAIL_APP_PASSWORD not set; printing instead.\n", subject)
+        print("GMAIL_APP_PASSWORD not set; not sending.\n", subject)
         return
     msg = MIMEMultipart("alternative")
     msg["Subject"], msg["From"], msg["To"] = subject, MAIL_FROM, MAIL_TO
@@ -198,45 +426,53 @@ def send_mail(subject, body_html):
         s.sendmail(MAIL_FROM, [MAIL_TO], msg.as_string())
 
 
+# ---- Main -------------------------------------------------------------------
 def main():
     try:
         seen = json.load(open(SEEN_FILE))
     except Exception:
         seen = []
-    seen_set = set(seen)
+    seen_set = set() if IGNORE_SEEN else set(seen)
 
     jobs = []
-    for f in (fetch_remotive, fetch_remoteok, fetch_wwr, fetch_jobicy, fetch_serp):
+    for f in (fetch_gjobs, fetch_web, fetch_ats, fetch_remotive, fetch_remoteok,
+              fetch_jobicy, fetch_wwr):
         try:
             got = f()
-            print(f"{f.__name__}: {len(got)} jobs")
+            print(f"{f.__name__}: {len(got)} fetched")
             jobs += got
         except Exception as e:
             print(f"{f.__name__} failed: {e}", file=sys.stderr)
 
     rows, batch = [], set()
+    kept = {}
     for j in jobs:
-        url = j["url"]
-        if not url or url in seen_set or url in batch:
+        k = key_of(j["url"])
+        if not k or k in seen_set or k in batch:
             continue
-        if not TITLE_OK.search(j["title"]) or TITLE_BAD.search(j["title"]):
+        if not fresh(j):
             continue
+        if j["kind"] != "post":
+            if not TITLE_OK.search(j["title"]) or TITLE_BAD.search(j["title"]):
+                continue
         c = classify(j)
         if not c:
             continue
         sc = score_job(j)
-        if sc < MIN_SCORE:
+        if j["kind"] != "post" and sc < MIN_SCORE:
             continue
-        batch.add(url)
+        batch.add(k)
+        kept[j["source"].split(" / ")[0]] = kept.get(j["source"].split(" / ")[0], 0) + 1
         rows.append(dict(j, tier=c[0], label=c[1], score=sc))
 
-    rows.sort(key=lambda r: (r["tier"], -r["score"]))
+    rows.sort(key=lambda r: (r["tier"], -r["score"], r["age"] if r["age"] is not None else 99))
+    print("kept by source:", kept)
     subject, body = build_email(rows)
     send_mail(subject, body)
 
-    seen = (seen + [r["url"] for r in rows])[-5000:]
+    seen = (seen + [key_of(r["url"]) for r in rows])[-5000:]
     json.dump(seen, open(SEEN_FILE, "w"), indent=0)
-    print(f"Sent {len(rows)} new jobs")
+    print(f"Sent {len(rows)} jobs (window: {DAYS} day(s))")
 
 
 if __name__ == "__main__":
