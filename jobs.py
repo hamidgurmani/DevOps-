@@ -70,6 +70,13 @@ SPAM_POST_RE = re.compile(
     r"cheat ?sheet|roadmap|europe|usa\b|us only|uk\b", re.I)
 LISTING_RE = re.compile(r"^\s*[\d,\+]+\s+.*\bjobs?\b|\bjobs? in\b|jobs? (vacancies|openings)", re.I)
 LISTING_URL_RE = re.compile(r"-jobs\.html|/jsearch/|/jobs-in-|/jobs/in-|/q-.*-l-", re.I)
+NON_ROLE_POST_RE = re.compile(
+    r"test manager|\bqa\b|tester|dynamics|\bsap\b|salesforce|data analyst|"
+    r"business analyst|project manager|product manager", re.I)
+AZURE_DEVOPS_TOOL_RE = re.compile(r"azure devops|\bado\b", re.I)
+REAL_DEVOPS_RE = re.compile(
+    r"devops engineer|\bsre\b|site reliability|kubernetes|terraform|cloud engineer|"
+    r"platform engineer|infrastructure engineer", re.I)
 ROLE_RE = re.compile(
     r"devops|\bsre\b|site reliability|cloud engineer|kubernetes|terraform|"
     r"infrastructure engineer|platform engineer|aws engineer", re.I)
@@ -214,7 +221,8 @@ def serp(params):
 
 # ---- Sources ----------------------------------------------------------------
 def fetch_gjobs():
-    chips = "date_posted:today" if DAYS <= 1 else "date_posted:3days"
+    chips = ("date_posted:today" if DAYS <= 1 else
+             "date_posted:3days" if DAYS <= 3 else "date_posted:week")
     out, skipped = [], []
     for q, loc in GJOBS_QUERIES:
         d = serp({"engine": "google_jobs", "q": q, "location": loc, "chips": chips})
@@ -366,7 +374,9 @@ def classify(j):
     if kind == "post":
         if not (HIRING_RE.search(text) and ROLE_RE.search(text)):
             return None
-        if SPAM_POST_RE.search(text):
+        if SPAM_POST_RE.search(text) or NON_ROLE_POST_RE.search(text):
+            return None
+        if AZURE_DEVOPS_TOOL_RE.search(text) and not REAL_DEVOPS_RE.search(text):
             return None
         # must clearly mention Pakistan or a Pakistani city (not just "remote")
         if not any(c in text for c in PK_TIER1 + PK_OTHER + ("pakistan",)):
