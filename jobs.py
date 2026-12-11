@@ -13,7 +13,7 @@ Changes from v1:
 
 SerpAPI usage per run: 7 searches (free plan = 250 per month).
 """
-import os, re, json, sys, html, smtplib, datetime, time
+import os, re, json, sys, html, smtplib, datetime, time, unicodedata
 from urllib.parse import urlparse
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -163,7 +163,10 @@ TARGET_PATTERNS = _target_patterns()
 
 
 def target_of(j):
-    text = f"{j['company']} {j['title']} {j['snippet']}".lower()
+    text = f"{j['company']} {j['title']}"
+    if j["kind"] == "post":
+        text += f" {j['snippet']}"
+    text = text.lower()
     for name, pat in TARGET_PATTERNS:
         if pat.search(text):
             return name
@@ -187,6 +190,23 @@ PK_ONLY_DOMAINS = ("rozee.pk", "mustakbil.com", "pk.indeed.com")
 
 
 # ---- Helpers ----------------------------------------------------------------
+def unaccent(s):
+    """'Karāchi' -> 'Karachi' so city names match."""
+    return "".join(c for c in unicodedata.normalize("NFKD", s or "") if not unicodedata.combining(c))
+
+
+def company_from_title(title):
+    """LinkedIn job titles look like 'DevOps Engineer at ACME — Lahore' or 'ACME hiring ...'."""
+    t = re.sub(r"\s*\|\s*LinkedIn\s*$", "", (title or "").strip(), flags=re.I)
+    m = re.match(r"^(.+?)\s+hiring\s+.+", t, re.I)
+    if m:
+        return m.group(1).strip()
+    if " at " in t:
+        c = re.split(r"\s+[\u2014\u2013|]\s+|\s+-\s+", t.rsplit(" at ", 1)[1])[0]
+        return c.strip(" .\u2026")
+    return ""
+
+
 def strip_html(s):
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", s or "")).strip()
 
@@ -333,7 +353,8 @@ def fetch_web():
             src = "LinkedIn post" if kind == "post" else domain(link)
             loc = "Pakistan" if kind == "web" and any(
                 domain(link).endswith(x) for x in PK_ONLY_DOMAINS) else ""
-            out.append(job(r.get("title"), "", loc, link, src, "", None, kind,
+            comp = company_from_title(r.get("title", "")) if "linkedin.com/jobs" in link else ""
+            out.append(job(r.get("title"), comp, loc, link, src, "", None, kind,
                            age, r.get("snippet", "")))
     return out
 
@@ -355,9 +376,9 @@ def fetch_companies():
             age = age_from_ago(r.get("date", ""))
             if not restricted and age is None:
                 continue
-            out.append(job(r.get("title"), "", "Pakistan", link,
-                           "LinkedIn (target company)", "", None, "web", age,
-                           r.get("snippet", "")))
+            out.append(job(r.get("title"), company_from_title(r.get("title", "")),
+                           "Pakistan", link, "LinkedIn (target company)", "", None,
+                           "web", age, r.get("snippet", "")))
     return out
 
 
@@ -447,9 +468,9 @@ def fetch_ats():
 def classify(j):
     """Return (tier, label) or None. Tier 5 = LinkedIn post."""
     kind = j["kind"]
-    loc = j["location"].lower()
-    title = j["title"].lower()
-    text = f"{title} {loc} {j['snippet'].lower()}"
+    loc = unaccent(j["location"]).lower()
+    title = unaccent(j["title"]).lower()
+    text = f"{title} {loc} {unaccent(j['snippet']).lower()}"
     is_remote = bool(j["remote"]) or any(w in text for w in ("remote", "work from home", "wfh"))
 
     if kind == "post":
@@ -546,7 +567,7 @@ def build_email(rows, diag=""):
         return (f"Job digest {today}: no new matches",
                 f"<p>No new matching jobs in the {window}.</p>" + diag)
     names = {1: "Tier 1 - Islamabad / Rawalpindi / Lahore",
-             2: "Tier 2 - Pakistan remote",
+             2: "Tier 2 - Pakistan remote, or city not shown (verify city / remote)",
              3: "Tier 3 - Worldwide remote (Pakistan / worldwide / Asia allowed)",
              4: "Tier 4 - Remote, eligibility unclear (verify)"}
     th = ("<table border='1' cellpadding='6' cellspacing='0' "
