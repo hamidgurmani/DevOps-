@@ -119,16 +119,14 @@ GJOBS_QUERIES = [
     ("DevOps Engineer", "Lahore, Pakistan"),
     ("DevOps Engineer remote", "Pakistan"),
 ]
-ROLES = '(devops OR "cloud engineer" OR SRE OR "site reliability")'
-CITIES = "(Islamabad OR Lahore OR Rawalpindi OR Pakistan)"
+ROLES = '(devops OR sre OR "cloud engineer")'
 WEB_QUERIES = [
-    (f"(site:rozee.pk OR site:mustakbil.com OR site:bayt.com) {ROLES} {CITIES}", "web"),
-    (f"site:pk.indeed.com {ROLES}", "web"),
-    (f'site:linkedin.com/posts ("we are hiring" OR hiring OR "looking for") {ROLES} '
-     f"(Islamabad OR Lahore OR Rawalpindi)", "post"),
-    (f'site:linkedin.com/posts (hiring OR "looking for" OR vacancy) {ROLES} '
-     f"(Pakistan OR remote)", "post"),
+    ("(site:rozee.pk OR site:mustakbil.com OR site:bayt.com) devops engineer", "web"),
+    ("site:pk.indeed.com devops engineer", "web"),
+    (f"site:linkedin.com/posts hiring {ROLES} (Islamabad OR Lahore OR Rawalpindi)", "post"),
+    (f"site:linkedin.com/posts hiring {ROLES} Pakistan", "post"),
 ]
+PK_ONLY_DOMAINS = ("rozee.pk", "mustakbil.com", "pk.indeed.com")
 
 
 # ---- Helpers ----------------------------------------------------------------
@@ -196,6 +194,7 @@ def fresh(j):
 
 SERP_CALLS = []
 ERRORS = []
+NOTES = []
 
 
 def serp(params):
@@ -215,19 +214,25 @@ def serp(params):
 # ---- Sources ----------------------------------------------------------------
 def fetch_gjobs():
     chips = "date_posted:today" if DAYS <= 1 else "date_posted:3days"
-    out = []
+    out, skipped = [], []
     for q, loc in GJOBS_QUERIES:
         d = serp({"engine": "google_jobs", "q": q, "location": loc, "chips": chips})
         for j in d.get("jobs_results", []):
             link = next((o["link"] for o in (j.get("apply_options") or [])
                          if o.get("link") and is_trusted(o["link"])), None)
             if not link:
+                for o in (j.get("apply_options") or [])[:1]:
+                    skipped.append(domain(o.get("link", "")) or "unknown")
                 continue  # no trusted apply link -> skip
             ext = j.get("detected_extensions", {})
             out.append(job(j.get("title"), j.get("company_name"), j.get("location"),
                            link, "Google Jobs / " + domain(link), j.get("description"),
                            bool(ext.get("work_from_home")), "board",
                            age_from_ago(ext.get("posted_at", ""))))
+    if skipped:
+        top = ", ".join(f"{d} x{skipped.count(d)}" for d in sorted(set(skipped),
+                        key=lambda x: -skipped.count(x))[:6])
+        NOTES.append(f"Google Jobs: {len(skipped)} results skipped, no trusted apply link ({top})")
     return out
 
 
@@ -236,17 +241,30 @@ def fetch_web():
     out = []
     for q, kind in WEB_QUERIES:
         d = serp({"engine": "google", "q": q, "num": 20, "tbs": tbs})
-        for r in d.get("organic_results", []):
+        results, restricted = d.get("organic_results", []), True
+        if not results:
+            # Google sometimes returns nothing for date-limited searches:
+            # retry once without the date limit and keep only results with a verifiable date.
+            if ERRORS and ERRORS[-1].startswith("SerpAPI (google)"):
+                ERRORS.pop()
+            NOTES.append(f"No results with date limit, retried without: {q[:60]}")
+            d = serp({"engine": "google", "q": q, "num": 20})
+            results, restricted = d.get("organic_results", []), False
+        for r in results:
             link = r.get("link", "")
             if not link:
                 continue
             if kind == "web" and not is_trusted(link):
                 continue
-            src = "LinkedIn post" if kind == "post" else domain(link)
             age = age_from_ago(r.get("date", ""))
             if kind == "post":
                 age = age_from_linkedin_url(link)  # exact date from the post ID
-            out.append(job(r.get("title"), "", "", link, src, "", None, kind,
+            if not restricted and age is None:
+                continue  # cannot verify freshness
+            src = "LinkedIn post" if kind == "post" else domain(link)
+            loc = "Pakistan" if kind == "web" and any(
+                domain(link).endswith(x) for x in PK_ONLY_DOMAINS) else ""
+            out.append(job(r.get("title"), "", loc, link, src, "", None, kind,
                            age, r.get("snippet", "")))
     return out
 
@@ -261,7 +279,8 @@ def fetch_remotive():
 
 
 def fetch_remoteok():
-    r = requests.get("https://remoteok.com/api", headers=UA, timeout=60)
+    r = requests.get("https://remoteok.com/api", params={"tag": "devops"},
+                     headers=UA, timeout=60)
     return [job(j.get("position"), j.get("company"), j.get("location"), j.get("url"),
                 "RemoteOK", j.get("description"), True, "feed",
                 age_from_dt(j.get("epoch") or j.get("date")))
@@ -270,7 +289,7 @@ def fetch_remoteok():
 
 def fetch_jobicy():
     r = requests.get("https://jobicy.com/api/v2/remote-jobs",
-                     params={"count": 50, "tag": "devops"}, headers=UA, timeout=60)
+                     params={"count": 100, "tag": "devops"}, headers=UA, timeout=60)
     return [job(j.get("jobTitle"), j.get("companyName"), j.get("jobGeo"), j.get("url"),
                 "Jobicy", j.get("jobDescription"), True, "feed",
                 age_from_dt(j.get("pubDate")))
@@ -414,6 +433,8 @@ def build_diag(counts, stats):
     if ERRORS:
         h.append("<p style='font-size:12px;color:#b00'>Errors: " +
                  html.escape("; ".join(ERRORS)) + "</p>")
+    if NOTES:
+        h.append("<p style='font-size:12px'>Notes: " + html.escape("; ".join(NOTES)) + "</p>")
     h.append("<table border='1' cellpadding='4' cellspacing='0' "
              "style='border-collapse:collapse;font-family:Arial;font-size:12px'>"
              "<tr><th>Source</th>" + "".join(f"<th>{c}</th>" for c in cols) + "</tr>")
