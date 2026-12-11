@@ -202,7 +202,8 @@ def serp(params):
     if not key:
         ERRORS.append("SERPAPI_KEY secret is missing")
         return {}
-    p = dict(params, api_key=key, gl="pk", hl="en")
+    p = {"gl": "pk", "hl": "en", "api_key": key}
+    p.update(params)  # a search can override the country (web searches use "us")
     d = requests.get("https://serpapi.com/search.json", params=p, timeout=60).json()
     SERP_CALLS.append(f"{params.get('engine')}: {str(params.get('q'))[:50]}")
     if "error" in d:
@@ -240,7 +241,9 @@ def fetch_web():
     tbs = "qdr:d" if DAYS <= 1 else "qdr:w"
     out = []
     for q, kind in WEB_QUERIES:
-        d = serp({"engine": "google", "q": q, "num": 20, "tbs": tbs})
+        # Google returns nothing for these site: searches when the country is Pakistan,
+        # so web searches use gl=us (the sites themselves are Pakistan-focused anyway).
+        d = serp({"engine": "google", "q": q, "num": 20, "tbs": tbs, "gl": "us"})
         results, restricted = d.get("organic_results", []), True
         if not results:
             # Google sometimes returns nothing for date-limited searches:
@@ -248,7 +251,7 @@ def fetch_web():
             if ERRORS and ERRORS[-1].startswith("SerpAPI (google)"):
                 ERRORS.pop()
             NOTES.append(f"No results with date limit, retried without: {q[:60]}")
-            d = serp({"engine": "google", "q": q, "num": 20})
+            d = serp({"engine": "google", "q": q, "num": 20, "gl": "us"})
             results, restricted = d.get("organic_results", []), False
         for r in results:
             link = r.get("link", "")
