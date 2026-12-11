@@ -120,6 +120,56 @@ COMPANIES = {
     "ashby": ["notion", "ramp", "linear"],
 }
 
+# ---- Target companies (merged from your Google list, F6S list and mine) -------
+# "Name|alias" entries: first name is shown, aliases also match.
+# SEARCH list = established employers likely to hire DevOps; searched on LinkedIn jobs
+# in batches when you tick "company_search". OTHER = small agencies/startups: only
+# highlighted with a star if they show up in any result.
+TARGETS_SEARCH = [
+    "Emumba", "Systems Limited|Systems Ltd|SystemsLtd", "10Pearls", "Devsinc",
+    "Folio3", "NetSol|NetSol Technologies", "Contour Software", "Teradata", "Ovex",
+    "KalSoft", "Arbisoft", "Afiniti", "VentureDive", "Tkxel", "Techlogix", "i2c",
+    "Ibex|TRG", "LMKR", "CyberSoft", "Jazz", "Telenor", "Zong", "PTCL", "Nayatel",
+    "Huawei", "Ericsson", "Careem", "Daraz", "NayaPay", "Easypaisa", "JazzCash",
+    "Bykea", "HBL", "Meezan Bank", "Bank Alfalah", "Discretelogix", "Bravado Solutions",
+    "DPL", "IOTA Solutions", "Ropstam", "Centangle", "Growstep", "TopGrade|WhattNexus",
+]
+TARGETS_OTHER = [
+    "Bit Technologies", "Jantrah Tech", "Software Development Hub", "Nuexus", "CDL",
+    "Redis Solution", "SignUp Solution", "Coding Souls", "Viremp", "Quaid Technologies",
+    "Eziline", "FoobarDigital", "CodesTechVista", "Neon Web", "Circular Byte",
+    "ScholarIn", "Startup OS", "Testly|Vortech", "Acumano", "Artnex", "Arlo.fyi",
+    "Silvanexum", "APRO", "Doerz.tech", "ZEVQYN", "Digital Premier Solutions",
+    "JobConnects", "grothiv", "CyMax", "Tryonixs", "Codivox", "Combinator.Network",
+    "M TECHUB", "MECHA Innovations", "SA Solutions", "Dream_X", "somiqo",
+    "Digital Silk Route", "HosterPK", "Shopsy.pk", "NovelsHub", "ibraidaofficial",
+    "Brandoryx", "IT Guy", "Graphiters", "Tech Munk", "Fantisco", "Digital Tajir",
+    "UP cure-way",
+]
+COMPANY_SEARCH = os.environ.get("COMPANY_SEARCH", "false").lower() == "true"
+
+
+def _target_patterns():
+    pats = []
+    for entry in TARGETS_SEARCH + TARGETS_OTHER:
+        names = entry.split("|")
+        for n in names:
+            pats.append((names[0], re.compile(
+                r"(?<![a-z0-9])" + re.escape(n.lower()) + r"(?![a-z0-9])")))
+    return pats
+
+
+TARGET_PATTERNS = _target_patterns()
+
+
+def target_of(j):
+    text = f"{j['company']} {j['title']} {j['snippet']}".lower()
+    for name, pat in TARGET_PATTERNS:
+        if pat.search(text):
+            return name
+    return ""
+
+
 # ---- SerpAPI queries (7 per run) --------------------------------------------
 GJOBS_QUERIES = [
     ("DevOps Engineer", "Islamabad, Pakistan"),
@@ -245,22 +295,30 @@ def fetch_gjobs():
     return out
 
 
-def fetch_web():
+def _google(q, retry=True):
+    """Google web search via SerpAPI. Returns (results, restricted_by_date)."""
     tbs = "qdr:d" if DAYS <= 1 else "qdr:w"
+    # Google returns nothing for these site: searches when the country is Pakistan,
+    # so web searches use gl=us (the sites themselves are Pakistan-focused anyway).
+    d = serp({"engine": "google", "q": q, "num": 20, "tbs": tbs, "gl": "us"})
+    results, restricted = d.get("organic_results", []), True
+    if not results and not retry:
+        if ERRORS and ERRORS[-1].startswith("SerpAPI (google)"):
+            ERRORS.pop()  # an empty batch is normal, not an error
+        return [], True
+    if not results:
+        if ERRORS and ERRORS[-1].startswith("SerpAPI (google)"):
+            ERRORS.pop()
+        NOTES.append(f"No results with date limit, retried without: {q[:60]}")
+        d = serp({"engine": "google", "q": q, "num": 20, "gl": "us"})
+        results, restricted = d.get("organic_results", []), False
+    return results, restricted
+
+
+def fetch_web():
     out = []
     for q, kind in WEB_QUERIES:
-        # Google returns nothing for these site: searches when the country is Pakistan,
-        # so web searches use gl=us (the sites themselves are Pakistan-focused anyway).
-        d = serp({"engine": "google", "q": q, "num": 20, "tbs": tbs, "gl": "us"})
-        results, restricted = d.get("organic_results", []), True
-        if not results:
-            # Google sometimes returns nothing for date-limited searches:
-            # retry once without the date limit and keep only results with a verifiable date.
-            if ERRORS and ERRORS[-1].startswith("SerpAPI (google)"):
-                ERRORS.pop()
-            NOTES.append(f"No results with date limit, retried without: {q[:60]}")
-            d = serp({"engine": "google", "q": q, "num": 20, "gl": "us"})
-            results, restricted = d.get("organic_results", []), False
+        results, restricted = _google(q)
         for r in results:
             link = r.get("link", "")
             if not link:
@@ -277,6 +335,29 @@ def fetch_web():
                 domain(link).endswith(x) for x in PK_ONLY_DOMAINS) else ""
             out.append(job(r.get("title"), "", loc, link, src, "", None, kind,
                            age, r.get("snippet", "")))
+    return out
+
+
+def fetch_companies():
+    """LinkedIn job pages for the target companies, searched in batches of 8 names."""
+    if not COMPANY_SEARCH:
+        return []
+    names = [e.split("|")[0] for e in TARGETS_SEARCH]
+    out = []
+    for i in range(0, len(names), 8):
+        batch = " OR ".join(f'"{n}"' for n in names[i:i + 8])
+        q = f'site:pk.linkedin.com/jobs/view (devops OR sre OR "cloud engineer") ({batch})'
+        results, restricted = _google(q, retry=False)
+        for r in results:
+            link = r.get("link", "")
+            if not link or not is_trusted(link):
+                continue
+            age = age_from_ago(r.get("date", ""))
+            if not restricted and age is None:
+                continue
+            out.append(job(r.get("title"), "", "Pakistan", link,
+                           "LinkedIn (target company)", "", None, "web", age,
+                           r.get("snippet", "")))
     return out
 
 
@@ -480,7 +561,8 @@ def build_email(rows, diag=""):
                      "<th>Apply</th></tr>")
         for r in g:
             parts.append(
-                f"<tr><td>{html.escape(r['title'])}</td><td>{html.escape(r['company'])}</td>"
+                f"<tr><td>{html.escape(r['title'])}</td>"
+                f"<td>{'&#9733; ' if r['target'] else ''}{html.escape(r['company'] or r['target'])}</td>"
                 f"<td>{html.escape(r['label'])}</td><td>{html.escape(r['source'])}</td>"
                 f"<td>{posted_label(r['age'])}</td><td>{r['score']}</td>"
                 f"<td><a href='{html.escape(r['url'])}'>Open</a></td></tr>")
@@ -525,7 +607,7 @@ def main():
     seen_set = set() if IGNORE_SEEN else set(seen)
 
     jobs, counts = [], {}
-    for f in (fetch_gjobs, fetch_web, fetch_ats, fetch_remotive, fetch_remoteok,
+    for f in (fetch_gjobs, fetch_web, fetch_companies, fetch_ats, fetch_remotive, fetch_remoteok,
               fetch_jobicy, fetch_wwr):
         try:
             got = f()
@@ -576,9 +658,11 @@ def main():
             continue
         batch.add(k)
         st["kept"] = st.get("kept", 0) + 1
-        rows.append(dict(j, tier=c[0], label=c[1], score=sc))
+        tgt = target_of(j)
+        rows.append(dict(j, tier=c[0], label=c[1], score=sc, target=tgt))
 
-    rows.sort(key=lambda r: (r["tier"], -r["score"], r["age"] if r["age"] is not None else 99))
+    rows.sort(key=lambda r: (r["tier"], not r["target"], -r["score"],
+                             r["age"] if r["age"] is not None else 99))
     print("per source:", json.dumps(stats))
     subject, body = build_email(rows, build_diag(counts, stats))
     send_mail(subject, body)
