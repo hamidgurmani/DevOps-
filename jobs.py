@@ -25,7 +25,8 @@ UA = {"User-Agent": "Mozilla/5.0 (personal job digest)"}
 SEEN_FILE = "seen.json"
 MAIL_TO = os.environ.get("MAIL_TO", "hamid.ciit.09@gmail.com")
 MAIL_FROM = os.environ.get("MAIL_FROM", MAIL_TO)
-DAYS = int(os.environ.get("DAYS", "3") or 3)
+DAYS = int(os.environ.get("DAYS", "3") or 3)              # Pakistan jobs
+REMOTE_DAYS = int(os.environ.get("REMOTE_DAYS", "7") or 7)  # worldwide remote jobs
 IGNORE_SEEN = os.environ.get("IGNORE_SEEN", "false").lower() == "true"
 ENABLE_WWR = os.environ.get("ENABLE_WWR", "false").lower() == "true"
 MIN_SCORE = 3
@@ -263,10 +264,11 @@ def job(title, company, location, url, source, desc="", remote=None,
                 snippet=strip_html(snippet))
 
 
-def fresh(j):
+def fresh(j, days=None):
+    days = DAYS if days is None else days
     if j["kind"] == "post" and j["age"] is None:
         return False
-    return j["age"] is None or j["age"] <= DAYS + 0.5
+    return j["age"] is None or j["age"] <= days + 0.5
 
 
 SERP_CALLS = []
@@ -562,33 +564,40 @@ def build_diag(counts, stats):
 
 def build_email(rows, diag=""):
     today = datetime.date.today().isoformat()
-    window = "last 24 hours" if DAYS <= 1 else f"last {DAYS} days"
-    if not rows:
-        return (f"Job digest {today}: no new matches",
-                f"<p>No new matching jobs in the {window}.</p>" + diag)
-    names = {1: "Tier 1 - Islamabad / Rawalpindi / Lahore",
-             2: "Tier 2 - Pakistan remote, or city not shown (verify city / remote)",
-             3: "Tier 3 - Worldwide remote (Pakistan / worldwide / Asia allowed)",
-             4: "Tier 4 - Remote, eligibility unclear (verify)"}
+
+    def window(n):
+        return "last 24 hours" if n <= 1 else f"last {n} days"
+
     th = ("<table border='1' cellpadding='6' cellspacing='0' "
           "style='border-collapse:collapse;font-family:Arial;font-size:13px'>")
-    parts = [f"<h2>New DevOps jobs - {today} ({window})</h2>"]
-    for t in (1, 2, 3, 4):
-        g = [r for r in rows if r["tier"] == t]
-        if not g:
-            continue
-        parts.append(f"<h3>{names[t]} ({len(g)})</h3>{th}<tr><th>Title</th><th>Company</th>"
-                     "<th>Location</th><th>Source</th><th>Posted</th><th>Match</th>"
-                     "<th>Apply</th></tr>")
-        for r in g:
-            parts.append(
+    head = ("<tr><th>Title</th><th>Company</th><th>Location</th><th>Source</th>"
+            "<th>Posted</th><th>Match</th><th>Apply</th></tr>")
+
+    def table(group):
+        out = [th + head]
+        for r in group:
+            out.append(
                 f"<tr><td>{html.escape(r['title'])}</td>"
                 f"<td>{'&#9733; ' if r['target'] else ''}{html.escape(r['company'] or r['target'])}</td>"
                 f"<td>{html.escape(r['label'])}</td><td>{html.escape(r['source'])}</td>"
                 f"<td>{posted_label(r['age'])}</td><td>{r['score']}</td>"
                 f"<td><a href='{html.escape(r['url'])}'>Open</a></td></tr>")
-        parts.append("</table>")
-    posts = [r for r in rows if r["tier"] == 5]
+        out.append("</table>")
+        return "".join(out)
+
+    pk = [r for r in rows if r["tier"] in (1, 2, 5)]
+    remote = [r for r in rows if r["tier"] in (3, 4)]
+    parts = [f"<h2>DevOps jobs - {today}</h2>",
+             f"<h2 style='background:#e8f0fe;padding:6px'>PART 1: Pakistan jobs "
+             f"({window(DAYS)})</h2>"]
+    if not pk:
+        parts.append("<p>No new Pakistan jobs in this window.</p>")
+    for t, name in ((1, "Islamabad / Rawalpindi / Lahore"),
+                    (2, "Pakistan remote, or city not shown (verify city / remote)")):
+        g = [r for r in pk if r["tier"] == t]
+        if g:
+            parts.append(f"<h3>{name} ({len(g)})</h3>" + table(g))
+    posts = [r for r in pk if r["tier"] == 5]
     if posts:
         parts.append(f"<h3>LinkedIn recruiter posts ({len(posts)})</h3>{th}"
                      "<tr><th>Post</th><th>Preview</th><th>Posted</th><th>Link</th></tr>")
@@ -599,11 +608,24 @@ def build_email(rows, diag=""):
                 f"<td>{posted_label(r['age'])}</td>"
                 f"<td><a href='{html.escape(r['url'])}'>Open</a></td></tr>")
         parts.append("</table>")
+
+    parts.append(f"<h2 style='background:#e6f4ea;padding:6px'>PART 2: Worldwide remote jobs "
+                 f"({window(REMOTE_DAYS)})</h2>")
+    if not remote:
+        parts.append("<p>No new worldwide remote jobs open to Pakistan in this window.</p>")
+    for t, name in ((3, "Worldwide / anywhere / Asia / Pakistan allowed"),
+                    (4, "Remote, eligibility unclear (verify before applying)")):
+        g = [r for r in remote if r["tier"] == t]
+        if g:
+            parts.append(f"<h3>{name} ({len(g)})</h3>" + table(g))
+
     parts.append("<p style='color:#666;font-size:12px'>Match = how many of your resume "
                  "keywords appear (higher is closer). Always confirm on the official "
                  "posting and read the location rule before applying.</p>")
     parts.append(diag)
-    return f"Job digest {today}: {len(rows)} new matches ({window})", "".join(parts)
+    subject = (f"Job digest {today}: {len(pk)} Pakistan + {len(remote)} remote "
+               f"new matches")
+    return subject, "".join(parts)
 
 
 def send_mail(subject, body_html):
@@ -662,9 +684,6 @@ def main():
         if not k or k in seen_set or k in batch:
             drop("seen/dup")
             continue
-        if not fresh(j):
-            drop("too old")
-            continue
         if j["kind"] != "post":
             if not TITLE_OK.search(j["title"]) or TITLE_BAD.search(j["title"]):
                 drop("title")
@@ -672,6 +691,10 @@ def main():
         c = classify(j)
         if not c:
             drop("location/eligibility")
+            continue
+        window = REMOTE_DAYS if c[0] in (3, 4) else DAYS
+        if not fresh(j, window):
+            drop("too old")
             continue
         sc = score_job(j)
         if j["kind"] != "post" and sc < MIN_SCORE:
@@ -690,7 +713,7 @@ def main():
 
     seen = (seen + [key_of(r["url"]) for r in rows])[-5000:]
     json.dump(seen, open(SEEN_FILE, "w"), indent=0)
-    print(f"Sent {len(rows)} jobs (window: {DAYS} day(s))")
+    print(f"Sent {len(rows)} jobs (Pakistan window: {DAYS}d, remote window: {REMOTE_DAYS}d)")
 
 
 if __name__ == "__main__":
