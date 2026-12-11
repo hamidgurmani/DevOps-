@@ -194,14 +194,21 @@ def fresh(j):
     return j["age"] is None or j["age"] <= DAYS + 0.5
 
 
+SERP_CALLS = []
+ERRORS = []
+
+
 def serp(params):
     key = os.environ.get("SERPAPI_KEY")
     if not key:
+        ERRORS.append("SERPAPI_KEY secret is missing")
         return {}
     p = dict(params, api_key=key, gl="pk", hl="en")
     d = requests.get("https://serpapi.com/search.json", params=p, timeout=60).json()
+    SERP_CALLS.append(f"{params.get('engine')}: {str(params.get('q'))[:50]}")
     if "error" in d:
         print("SerpAPI:", d["error"], file=sys.stderr)
+        ERRORS.append(f"SerpAPI ({params.get('engine')}): {d['error']}")
     return d
 
 
@@ -397,12 +404,32 @@ def posted_label(age):
 
 
 # ---- Email ------------------------------------------------------------------
-def build_email(rows):
+def build_diag(counts, stats):
+    cols = ["fetched", "seen/dup", "too old", "title", "location/eligibility",
+            "low match", "kept"]
+    h = ["<hr><h4>Diagnostics (what each source returned)</h4>",
+         "<p style='font-size:12px'>Fetch functions: " +
+         ", ".join(f"{k}={v}" for k, v in counts.items()) +
+         f". SerpAPI searches used: {len(SERP_CALLS)}.</p>"]
+    if ERRORS:
+        h.append("<p style='font-size:12px;color:#b00'>Errors: " +
+                 html.escape("; ".join(ERRORS)) + "</p>")
+    h.append("<table border='1' cellpadding='4' cellspacing='0' "
+             "style='border-collapse:collapse;font-family:Arial;font-size:12px'>"
+             "<tr><th>Source</th>" + "".join(f"<th>{c}</th>" for c in cols) + "</tr>")
+    for g, st in sorted(stats.items()):
+        h.append(f"<tr><td>{html.escape(g)}</td>" +
+                 "".join(f"<td>{st.get(c, 0)}</td>" for c in cols) + "</tr>")
+    h.append("</table>")
+    return "".join(h)
+
+
+def build_email(rows, diag=""):
     today = datetime.date.today().isoformat()
     window = "last 24 hours" if DAYS <= 1 else f"last {DAYS} days"
     if not rows:
         return (f"Job digest {today}: no new matches",
-                f"<p>No new matching jobs in the {window}.</p>")
+                f"<p>No new matching jobs in the {window}.</p>" + diag)
     names = {1: "Tier 1 - Islamabad / Rawalpindi / Lahore",
              2: "Tier 2 - Pakistan remote",
              3: "Tier 3 - Worldwide remote (Pakistan / worldwide / Asia allowed)",
@@ -438,6 +465,7 @@ def build_email(rows):
     parts.append("<p style='color:#666;font-size:12px'>Match = how many of your resume "
                  "keywords appear (higher is closer). Always confirm on the official "
                  "posting and read the location rule before applying.</p>")
+    parts.append(diag)
     return f"Job digest {today}: {len(rows)} new matches ({window})", "".join(parts)
 
 
@@ -462,40 +490,63 @@ def main():
         seen = []
     seen_set = set() if IGNORE_SEEN else set(seen)
 
-    jobs = []
+    jobs, counts = [], {}
     for f in (fetch_gjobs, fetch_web, fetch_ats, fetch_remotive, fetch_remoteok,
               fetch_jobicy, fetch_wwr):
         try:
             got = f()
+            counts[f.__name__] = len(got)
             print(f"{f.__name__}: {len(got)} fetched")
             jobs += got
         except Exception as e:
+            counts[f.__name__] = "FAILED"
+            ERRORS.append(f"{f.__name__}: {e}")
             print(f"{f.__name__} failed: {e}", file=sys.stderr)
 
     rows, batch = [], set()
-    kept = {}
+    stats = {}
+
+    def grp(j):
+        src = j["source"]
+        if src.startswith("Career page"):
+            return "Career pages"
+        if src.startswith("Google Jobs"):
+            return "Google Jobs"
+        return src
+
     for j in jobs:
+        st = stats.setdefault(grp(j), {})
+
+        def drop(reason):
+            st[reason] = st.get(reason, 0) + 1
+
+        st["fetched"] = st.get("fetched", 0) + 1
         k = key_of(j["url"])
         if not k or k in seen_set or k in batch:
+            drop("seen/dup")
             continue
         if not fresh(j):
+            drop("too old")
             continue
         if j["kind"] != "post":
             if not TITLE_OK.search(j["title"]) or TITLE_BAD.search(j["title"]):
+                drop("title")
                 continue
         c = classify(j)
         if not c:
+            drop("location/eligibility")
             continue
         sc = score_job(j)
         if j["kind"] != "post" and sc < MIN_SCORE:
+            drop("low match")
             continue
         batch.add(k)
-        kept[j["source"].split(" / ")[0]] = kept.get(j["source"].split(" / ")[0], 0) + 1
+        st["kept"] = st.get("kept", 0) + 1
         rows.append(dict(j, tier=c[0], label=c[1], score=sc))
 
     rows.sort(key=lambda r: (r["tier"], -r["score"], r["age"] if r["age"] is not None else 99))
-    print("kept by source:", kept)
-    subject, body = build_email(rows)
+    print("per source:", json.dumps(stats))
+    subject, body = build_email(rows, build_diag(counts, stats))
     send_mail(subject, body)
 
     seen = (seen + [key_of(r["url"]) for r in rows])[-5000:]
